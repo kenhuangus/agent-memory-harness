@@ -119,14 +119,39 @@ def _maybe_coverage(store, coverage: bool):
     return CoverageRerankStore(store)
 
 
+def _maybe_fuse(store, fuse: bool):
+    """Wrap the rebuilt store in cross-backend RRF fusion (mirrors $MEMORY_FUSE).
+
+    The rebuilt store is a single vector backend, so fusing it alone would be a no-op:
+    rebuild the same items into lexical siblings (markdown + fts5) and RRF across the
+    three — the backend spread production fuses (minus graph, which needs typed relations).
+    """
+    if not fuse:
+        return store
+    from memeval.stores import Fts5Store, MarkdownStore
+    from memeval.stores.fusion import FusionStore
+    root = tempfile.mkdtemp()
+    backends = {
+        "vectors": store,
+        "markdown": MarkdownStore(os.path.join(root, "markdown")),
+        "fts5": Fts5Store(os.path.join(root, "fts5.db")),
+    }
+    for item in store.all():
+        backends["markdown"].write(item)
+        backends["fts5"].write(item)
+    return FusionStore(store, backends)
+
+
 def _run_profile(profile, items, queries, k, judge_client, rerank="none",
-                 expand="none", expand_model="openrouter/auto", coverage=False):
+                 expand="none", expand_model="openrouter/auto", coverage=False,
+                 fuse=False):
     from memeval.stores.embedders import rebuild_store
     id2content = {it.item_id: it.content for it in items}
     embed = _embedder_for(profile)
     dest = os.path.join(tempfile.mkdtemp(), "rebuilt.db")
     store = rebuild_store(items, dest, embed=embed,
                           embed_model=getattr(embed, "model", None) if embed else None)
+    store = _maybe_fuse(store, fuse)  # innermost, matching the contract chain
     store = _maybe_rerank(store, rerank)
     store = _maybe_coverage(store, coverage)
     store = _maybe_expand(store, expand, expand_model)
@@ -172,6 +197,8 @@ def main(argv=None) -> int:
     ap.add_argument("--expand-model", default="openrouter/auto", help="expansion model when --expand llm")
     ap.add_argument("--coverage", action="store_true",
                     help="deterministic coverage re-rank (mirrors $MEMORY_COVERAGE_RERANK)")
+    ap.add_argument("--fuse", action="store_true",
+                    help="cross-backend RRF fusion (mirrors $MEMORY_FUSE)")
     ap.add_argument("--model", default="openai/gpt-4o-mini")  # pinned deterministic judge
     # gate thresholds (see docs/research/cookbook-improvement-loop.md)
     ap.add_argument("--min-useful-hit-rate", type=float, default=0.60)
@@ -188,10 +215,11 @@ def main(argv=None) -> int:
     for p in args.profiles:
         r = _run_profile(p, items, queries, args.k, jc, rerank=args.rerank,
                          expand=args.expand, expand_model=args.expand_model,
-                         coverage=args.coverage)
+                         coverage=args.coverage, fuse=args.fuse)
         r["rerank"] = args.rerank
         r["expand"] = args.expand
         r["coverage"] = args.coverage
+        r["fuse"] = args.fuse
         results.append(r)
         print(f"\n=== profile {p} ===")
         for key, val in r.items():
