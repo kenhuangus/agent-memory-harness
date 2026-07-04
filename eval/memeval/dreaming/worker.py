@@ -278,6 +278,20 @@ def _read_use_induction() -> bool:
     return os.environ.get("DREAM_INDUCTION") == "1"
 
 
+def _read_use_supersede() -> bool:
+    """ADR-storage-015: supersession chains are DEFAULT OFF.
+
+    Opt in with ``MEMORY_SUPERSEDE=1``: the contradiction pass then RETAINS each
+    loser as a recall-invisible audit row (metadata ``superseded_by`` /
+    ``superseded_at``; winner gets ``supersedes_id``) instead of deleting it.
+    Off (unset / ``0`` / ``off`` / ``false`` / ``none``) keeps today's delete
+    behavior byte-identical. The parse mirrors the read-side wrapper in the
+    plugin contract seam so one env value means one thing on both sides.
+    """
+    choice = (os.environ.get("MEMORY_SUPERSEDE") or "").strip().lower()
+    return choice not in ("", "0", "off", "false", "none")
+
+
 def _read_induction_max_calls() -> int:
     """Resolve ``$DREAM_INDUCTION_MAX_CALLS`` to an int (separate budget per §3).
 
@@ -1881,6 +1895,45 @@ def _disjointness_check(named_sets: list[tuple[str, set[str]]]) -> None:
                 )
 
 
+def _supersede_pair(
+    store: MemoryStore,
+    items_by_id: dict[str, MemoryItem],
+    pair: "ContradictionPair",
+    *,
+    now: float,
+) -> None:
+    """Retain ``pair.loser_id`` as a superseded audit row instead of deleting it.
+
+    ADR-storage-015 (``MEMORY_SUPERSEDE=1``): the loser keeps its content but gains
+    ``superseded_by`` (winner id) + ``superseded_at`` (this dream run's cached now);
+    the winner gains ``supersedes_id`` (loser id — audit convenience; the loser-side
+    chain is authoritative when one winner beats several losers). Recall hides
+    superseded rows at the plugin contract seam (:mod:`memeval.stores.supersede`);
+    the raw store keeps them for audit/replay. Takes ``store`` as a parameter (like
+    ``_run_induction``) so the worker's protocol-only ``self.store`` audit holds.
+    """
+    # Lazy import — single home for the metadata vocabulary (§J-J3-2 posture).
+    from ..stores.supersede import SUPERSEDED_AT, SUPERSEDED_BY, SUPERSEDES_ID
+
+    loser = items_by_id.get(pair.loser_id)
+    if loser is not None:
+        loser.metadata = dict(loser.metadata or {})
+        loser.metadata[SUPERSEDED_BY] = pair.winner_id
+        loser.metadata[SUPERSEDED_AT] = now
+        store.write(loser)
+    winner = items_by_id.get(pair.winner_id)
+    if winner is not None:
+        winner.metadata = dict(winner.metadata or {})
+        winner.metadata[SUPERSEDES_ID] = pair.loser_id
+        store.write(winner)
+    emit(
+        "dream.supersede",
+        loser_id=pair.loser_id,
+        winner_id=pair.winner_id,
+        superseded_at=now,
+    )
+
+
 class DreamingWorker:
     """Offline memory-consolidation engine — Jobs 1 (dedup) + 4 (TTL) + 2 (contradiction) + 3 (governance)."""
 
@@ -1946,6 +1999,16 @@ class DreamingWorker:
             items: list[MemoryItem] = []
             for _page in _iter_store_pages(self.store):
                 items.extend(_page)
+            # ADR-storage-015: supersession audit rows are INERT to consolidation.
+            # A retained contradiction loser must never be re-judged (it would
+            # re-contradict its winner every run), dedup-retired, or TTL-pruned
+            # (either would destroy the audit row). Unconditional on purpose:
+            # such rows only exist if MEMORY_SUPERSEDE was ever enabled, so any
+            # store without them — every store today with the flag off — walks
+            # through this filter byte-identically.
+            from ..stores.supersede import is_superseded  # lazy (§J-J3-2 posture)
+
+            items = [it for it in items if not is_superseded(it)]
             total_items = len(items)
 
             retention_days = _read_item_retention_days()
@@ -2092,9 +2155,21 @@ class DreamingWorker:
                 )
 
             # JOB2 §F-J2-3: contradiction deletes complete BEFORE governance pass.
+            # ADR-storage-015 (MEMORY_SUPERSEDE=1, default OFF): each loser is
+            # RETAINED as a marked audit row instead of deleted. Either way the
+            # loser id lands in contradicted_loser_ids, so the downstream
+            # working-set exclusions and the 5-set disjointness accounting are
+            # IDENTICAL to the delete path — the invariant is untouched.
+            supersede_on = _read_use_supersede()
+            items_by_id: dict[str, MemoryItem] = (
+                {it.item_id: it for it in items} if supersede_on else {}
+            )
             contradicted_loser_ids: set[str] = set()
             for pair in contradiction_result.pairs:
-                self.store.delete(pair.loser_id)
+                if supersede_on:
+                    _supersede_pair(self.store, items_by_id, pair, now=now_cached)
+                else:
+                    self.store.delete(pair.loser_id)
                 contradicted_loser_ids.add(pair.loser_id)
 
             # ── JOB 3 governance pass ───────────────────────────────────────
