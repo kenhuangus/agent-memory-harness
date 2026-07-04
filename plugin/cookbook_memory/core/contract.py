@@ -205,10 +205,40 @@ def build_store(store_path: str) -> MemoryStore:
     store.profile_name = config.profile_name
     store.recall_min_score = config.recall_min_score
     # Compose the opt-in retrieval wrappers (all default-off, so production is byte-identical
-    # unless a flag is set): query-expansion innermost (it fans the query out and merges base
-    # candidates), then deterministic coverage re-rank, then the cross-encoder reranker over the
-    # merged/ranked set.
-    return _maybe_wrap_reranker(_maybe_wrap_coverage(_maybe_wrap_query_expand(store)))
+    # unless a flag is set): cross-backend RRF fusion innermost (it replaces the routed read
+    # itself), then query-expansion (it fans the query out and merges base candidates), then
+    # deterministic coverage re-rank, then the cross-encoder reranker over the merged/ranked set.
+    return _maybe_wrap_reranker(
+        _maybe_wrap_coverage(_maybe_wrap_query_expand(_maybe_wrap_fusion(store, backends)))
+    )
+
+
+def _maybe_wrap_fusion(store: MemoryStore, backends: dict[str, MemoryStore]) -> MemoryStore:
+    """Optionally wrap the routed store in cross-backend RRF fusion (Elastic Atlas style).
+
+    The router classifies each query to ONE backend, so a misclassification costs the whole
+    recall; fusion skips routing on the READ path and RRF-merges every backend's ranked
+    results (rank constant 60, per-backend depth ``max(k, 20)``). ``backends`` is the same
+    registry the Router was built over — passed in because ``RouterStore`` does not expose
+    it. Fused reads query the raw backends, so the router's per-route score floor does not
+    apply on this path. Writes/get/all/delete still go through the router untouched. Off by
+    default:
+
+    * ``$MEMORY_FUSE=1`` (or ``true``/``rrf``) — enable.
+    * unset / ``0`` / ``off`` / ``false`` / ``none`` — routed reads unchanged (default).
+
+    Preserves the observability attrs; lazy import.
+    """
+    choice = (os.environ.get("MEMORY_FUSE") or "").strip().lower()
+    if choice in ("", "0", "off", "false", "none"):
+        return store
+    from memeval.stores.fusion import FusionStore
+
+    wrapped = FusionStore(store, backends)
+    for attr in ("profile_name", "recall_min_score"):
+        if hasattr(store, attr):
+            setattr(wrapped, attr, getattr(store, attr))
+    return wrapped
 
 
 def _maybe_wrap_coverage(store: MemoryStore) -> MemoryStore:
