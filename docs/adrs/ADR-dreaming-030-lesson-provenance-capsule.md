@@ -68,11 +68,22 @@ byte-identical to pre-030 behavior).
   DEFAULT-ON settings and a stub LLM asserting a cross-membership (participant, quarantined)
   pair, the quarantined item survives the run — the pair is rejected by batch-id validation
   because `exclude_ids` kept the quarantined item out of the LLM batch.
-- Tier-2 (`extract_ab.py --variants V6 --sessions 4 --judge`, pinned `openai/gpt-4o-mini`
-  judge, run with `DREAM_PROVENANCE=1`): the prompt is unchanged so extraction quality is
-  unchanged by construction; the run proves the pipeline end-to-end and the written items were
-  spot-checked to carry the capsule. Thresholds: transferable ≥ 0.50, actionable ≥ 0.50,
-  yield ≥ 1.
+- Gate A (Tier-2). Run: `eval/tools/extract_ab.py --variants V6 --sessions 4 --judge`
+  (judge pinned `openai/gpt-4o-mini` in `extract_ab.py`) with `DREAM_PROVENANCE=1`, log
+  `/home/kenhu/.w5-prov-gatea.log`. Verbatim: `input: 4 session chunks (12000 chars each)`;
+  `=== variant V6 ===`;
+  `yield: 11 memories | okf_type: {'Fix': 2, 'Strategy': 2, 'Decision': 1, 'Mistake': 2, 'Bug': 2, 'Convention': 2}`;
+  `transferable_fraction: 1.0`; `actionable_fraction:   1.0`;
+  `SPOT-CHECK PASS: 4 items, all carry provenance capsule` (same extraction path, flag on,
+  every written item carries the capsule). The prompt is unchanged (sha256-pinned) so
+  extraction quality is unchanged by construction; thresholds transferable ≥ 0.50,
+  actionable ≥ 0.50, yield ≥ 1 all met.
+- Gate B (unit tests; WSL venv, `DREAM_PROVENANCE` unset, log
+  `/home/kenhu/.w5-prov-gateb2.log`): `eval/memeval/dreaming/tests/test_provenance.py` →
+  `9 passed in 4.47s`, including `test_flag_off_items_byte_identical_no_provenance_key`
+  asserting `metadata == {"extracted_from": "s", "okf_type": "Strategy"}` with no
+  `provenance` key — flag-off byte-identity; plus capsule attach, retry-unchanged, strict
+  quarantine, and grandfathering (`"1"`/unset quarantine nothing).
 
 ## Consequences
 
