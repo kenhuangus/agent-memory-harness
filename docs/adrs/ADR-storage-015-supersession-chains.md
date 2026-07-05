@@ -20,11 +20,13 @@ origin: Elastic Atlas (supersedes_id/superseded_by/superseded_at; recall must_no
 
 The dream contradiction pass (Job 2) hard-deletes the loser of every adjudicated pair. That
 is irreversible: a wrong adjudication silently destroys the fact, and there is no way to
-replay or audit why a memory disappeared. Elastic Atlas instead marks the loser superseded
+replay or audit why a memory disappeared. Elastic Atlas
+([Agent memory with Elasticsearch](https://www.elastic.co/search-labs/blog/agent-memory-elasticsearch),
+open-sourced 2026-06-30) instead marks the loser superseded
 (`superseded_by`/`superseded_at`, winner gets `supersedes_id`) and filters recall on
 `must_not exists superseded_by` with an `include_superseded` audit escape hatch; TOKI
-(arXiv 2606.06240) found retaining losers as audit rows both lifted LoCoMo accuracy (+0.86)
-and made adjudication replayable via keyed logging.
+([arXiv 2606.06240](https://arxiv.org/abs/2606.06240)) found retaining losers as audit rows
+both lifted LoCoMo accuracy (+0.86) and made adjudication replayable via keyed logging.
 
 ## Decision
 
@@ -51,6 +53,39 @@ to today). On (`1`/`true`/`on`), two seams:
   rows. The first fetch is the plain inner top-k — a store with no superseded rows returns
   byte-identical results; only an actual drop triggers the deeper backfill fetch.
 
+## Evidence (gates)
+
+**Gate A (Tier-2 consolidation, flag ON) — PASS.** A1 — reconstructed certified Tier-2
+procedure (exact replica of `.t2-wave1.sh`, the run whose numbers ADR-storage-014 cites as
+prior Tier-2 certification: `.venv/bin/python eval/tools/extract_ab.py --variants V6
+--sessions 12 --judge`, judge PINNED `openai/gpt-4o-mini`, shared `consolidation_gate._judge`),
+run with `MEMORY_SUPERSEDE=1`, verbatim: "input: 12 session chunks (12000 chars each)" /
+"yield: 15 memories" / "transferable_fraction: 1.0" / "actionable_fraction: 1.0". A2 — real
+dream-worker run over an ext4 copy of the ADR-011..014 fixture store with `MEMORY_SUPERSEDE=1`
+(batch contradiction path, `DREAM_CONTRADICTION_NEIGHBORHOOD=0`, because the fixture's stored
+vectors are 1024-dim Voyage rows): 6 contradiction pairs adjudicated, verbatim "post-dream
+items: 156 | superseded (retained losers): 6 | winners carrying supersedes_id: 6", 6
+`dream.supersede` events in the run diary (each with `loser_id`/`winner_id`/`superseded_at`),
+and "DREAM_RUN_RESULT: COMPLETED_NO_DISJOINTNESS_ABORT" — the 5-set mutation-disjointness
+invariant held with losers retained. A3 — `eval/tools/consolidation_gate.py --judge --sample 60`
+(pinned judge) on the post-dream flag-ON copy (treatment): transferable 0.983 / actionable
+0.783 / "RESULT: PASS"; on the untouched fixture (control): transferable 0.983 / actionable
+0.767 / "RESULT: PASS" — retained audit rows do not degrade the consolidation bars.
+
+**Gate B (retrieval no-regression, deterministic, no judge) — PASS.** Fixture store
+`C:\Users\kenhu\agent-memory-harness\results\vsympy_sympy_sequence-plugin-dreamed-8c48b84-1\_memory\.cookbook-memory`,
+procedure mirrors `eval/tools/recall_precision_gate.py` (the ADR-011..014 fixture procedure):
+items loaded via contract `build_store().all()`, rebuilt into a fresh offline store (fixture's
+stored vectors are 1024-dim Voyage rows; offline default is 256-dim, so direct search over the
+stored vectors is unusable offline — the rebuild re-embeds with the offline hash embedder),
+then the 18 real fixture queries run at k=5 twice over the SAME rebuilt store: arm OFF = the
+rebuilt store as-is; arm ON = wrapped in `SupersedeFilterStore`, exactly what
+`$MEMORY_SUPERSEDE=1` adds at the contract seam (seam type verified via `build_store`: flag
+OFF → `RouterStore`, flag ON → `SupersedeFilterStore`). Verbatim: "items: 158 | superseded
+rows in fixture: 0 | queries: 18 | k=5" / "identical_id_lists: True (18/18 queries identical)"
+/ "GATE_B_RESULT: PASS". Flag-off and flag-on reads are byte-identical on a store with no
+superseded rows.
+
 ## Consequences
 
 - Default behavior byte-identical (flag off; new wrapper not constructed; delete loop
@@ -59,6 +94,5 @@ to today). On (`1`/`true`/`on`), two seams:
   is a convenience pointer and keeps only the latest loser when one winner beats several.
 - Yield counters that scan `store.all()` (e.g. the Tier-2 consolidation gate) will count
   retained audit rows when the flag was on for the dream run being measured.
-- Not gate-certified in this PR: Tier-2 consolidation gate + the deterministic Tier-1
-  no-regression check (18 fixture queries, flag off vs on, identical id lists) run
-  post-review per the loop procedure.
+- Gate-certified above (Tier-2 consolidation with the flag on + deterministic retrieval
+  no-regression). Not Tier-3-confirmed; the gates are necessary, not sufficient.
