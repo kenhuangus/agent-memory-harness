@@ -278,6 +278,17 @@ def _read_use_induction() -> bool:
     return os.environ.get("DREAM_INDUCTION") == "1"
 
 
+def _read_provenance_strict() -> bool:
+    """ADR-dreaming-030: provenance quarantine is STRICT-ONLY, default OFF.
+
+    Only the literal ``DREAM_PROVENANCE=strict`` routes provenance-less
+    daydream lessons to the quarantine set. ``"1"`` (attach-only) and unset
+    quarantine nothing — pre-030 items with no provenance field at all are
+    explicitly grandfathered unless an operator opts into strict.
+    """
+    return os.environ.get("DREAM_PROVENANCE", "").strip().lower() == "strict"
+
+
 def _read_induction_max_calls() -> int:
     """Resolve ``$DREAM_INDUCTION_MAX_CALLS`` to an int (separate budget per §3).
 
@@ -1899,6 +1910,9 @@ class DreamingWorker:
          2. NFS detection BEFORE basedir lock.
          3. Acquire basedir flock.
          4. Walk ``store.all()``.
+            (ADR-dreaming-030: under ``DREAM_PROVENANCE=strict`` only,
+            provenance-less daydream lessons are quarantined out of the
+            working set here — left in the store, untouched by every pass.)
          5. TTL pass: select pruned ids; ``self.store.delete()`` each (Job 4).
          6. Re-scan surviving items + cluster by normalized content.
          7. Dedup pass: pick winner per cluster; ``self.store.delete()`` losers (Job 1).
@@ -1946,6 +1960,30 @@ class DreamingWorker:
             items: list[MemoryItem] = []
             for _page in _iter_store_pages(self.store):
                 items.extend(_page)
+
+            # ── ADR-dreaming-030 provenance quarantine (strict-only) ────────
+            # Under DREAM_PROVENANCE=strict, a daydream-distilled lesson with
+            # no provenance capsule is routed to a quarantine set: it stays in
+            # the store untouched but does NOT participate in this pass, so no
+            # consolidation mutation can act on an unattributed lesson. Any
+            # other flag value (unset, "1") quarantines nothing — pre-030
+            # items are explicitly grandfathered. Quarantined ids never enter
+            # any pass, so they cannot appear in the 5 mutation-disjoint sets.
+            quarantined_ids: list[str] = []
+            if _read_provenance_strict():
+                participating: list[MemoryItem] = []
+                for it in items:
+                    if it.source == "daydream" and "provenance" not in (it.metadata or {}):
+                        quarantined_ids.append(it.item_id)
+                    else:
+                        participating.append(it)
+                items = participating
+                if quarantined_ids:
+                    emit(
+                        "dream.provenance_quarantined",
+                        n_items=len(quarantined_ids),
+                        item_ids=sorted(quarantined_ids),
+                    )
             total_items = len(items)
 
             retention_days = _read_item_retention_days()
