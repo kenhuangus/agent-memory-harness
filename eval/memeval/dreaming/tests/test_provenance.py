@@ -212,3 +212,51 @@ def test_strict_spares_provenanced_and_non_daydream_items(monkeypatch, spy_emit)
     remaining = {it.item_id for it in store.all()}
     assert "c" in remaining and len(remaining) == 2
     assert not any(e[0] == "dream.provenance_quarantined" for e in spy_emit)
+
+
+class _CrossPairStub:
+    """Neighborhood-pass stub: always claims (a, noprov) is a pair — a
+    cross-membership judgment naming the quarantined item as one member."""
+
+    model = "stub"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete(self, prompt, *, system, max_tokens):
+        self.calls += 1
+        return Completion(
+            text='{"pairs":[{"a_id":"a","b_id":"noprov","rationale":"dup"}]}',
+            tokens_in=1, tokens_out=1,
+        )
+
+
+def test_strict_quarantine_survives_default_on_neighborhood_passes(monkeypatch, spy_emit):
+    """The neighborhood dedup + contradiction passes (DEFAULT ON) re-fetch
+    neighbors via store.search(), which resurfaces quarantined items the
+    working-set filter removed. The exclude_ids seam must keep them out of
+    the LLM batch so a cross-membership pair can never delete them."""
+    monkeypatch.setenv("DREAM_PROVENANCE", "strict")
+    monkeypatch.delenv("DREAM_DEDUP_NEIGHBORHOOD", raising=False)          # default ON
+    monkeypatch.delenv("DREAM_CONTRADICTION_NEIGHBORHOOD", raising=False)  # default ON
+    monkeypatch.setenv("DREAM_CONTRADICTION_MAX_CALLS", "1")  # dedup shares this budget
+    stub = _CrossPairStub()
+    monkeypatch.setattr(worker_module, "_make_llm_client", lambda: stub)
+    store = _store_with(
+        # Distinct normalized contents: lexical dedup retires nothing, so the
+        # neighborhood passes are the only mutation path under test.
+        _mk_item("a", "pin the judge model before benchmarking", metadata=_CAPSULE),
+        _mk_item("b", "always pin the judge model before benchmarks", metadata=_CAPSULE),
+        _mk_item("noprov", "pin the judge model before benchmarking runs"),
+    )
+    DreamingWorker(store).run()
+    # Both passes really ran an LLM batch (the defect is unreachable if the
+    # neighborhood was thin and the call skipped)...
+    assert stub.calls >= 1
+    # ...and the (a, noprov) pair was rejected by batch-id validation because
+    # noprov never entered the batch: nothing is deleted.
+    assert {it.item_id for it in store.all()} == {"a", "b", "noprov"}
+    assert any(e[0] == "dream.dedup_invalid_id_dropped" for e in spy_emit)
+    q = [e for e in spy_emit if e[0] == "dream.provenance_quarantined"]
+    assert len(q) == 1
+    assert q[0][1] == {"n_items": 1, "item_ids": ["noprov"]}

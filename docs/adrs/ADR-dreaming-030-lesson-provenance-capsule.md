@@ -48,8 +48,13 @@ byte-identical to pre-030 behavior).
   unattributed lesson. One `dream.provenance_quarantined` event carries the count + sorted
   ids. Grandfathering is explicit: `"1"` (attach-only) and unset quarantine **nothing**, so
   pre-030 items (no provenance field at all) are exempt unless an operator opts into strict.
-  Quarantined ids never enter any pass, so they cannot appear in the five mutation-disjoint
-  sets — the ADR-002 disjointness invariant is untouched.
+  Invisibility is enforced at **two** seams: (1) quarantined items are dropped from the
+  worker's working set, and (2) their ids are passed as `exclude_ids` to the neighborhood
+  dedup/contradiction passes (both default-on), which re-fetch neighbors via `store.search()`
+  and would otherwise resurface quarantined items into their LLM batches as deletable
+  neighbors. A quarantined item can therefore be neither a pair loser nor a pair winner, so
+  quarantined ids cannot appear in the five mutation-disjoint sets — the ADR-002
+  disjointness invariant is untouched.
 
 ## Evidence
 
@@ -59,7 +64,10 @@ byte-identical to pre-030 behavior).
   set); validate-retry behavior unchanged with the flag on; strict quarantines a
   provenance-less daydream duplicate pair (store untouched, event emitted) while `"1"` and
   unset leave dedup behavior identical to today; provenanced daydream items and non-daydream
-  items are never quarantined.
+  items are never quarantined; with the neighborhood dedup + contradiction passes at their
+  DEFAULT-ON settings and a stub LLM asserting a cross-membership (participant, quarantined)
+  pair, the quarantined item survives the run — the pair is rejected by batch-id validation
+  because `exclude_ids` kept the quarantined item out of the LLM batch.
 - Tier-2 (`extract_ab.py --variants V6 --sessions 4 --judge`, pinned `openai/gpt-4o-mini`
   judge, run with `DREAM_PROVENANCE=1`): the prompt is unchanged so extraction quality is
   unchanged by construction; the run proves the pipeline end-to-end and the written items were
