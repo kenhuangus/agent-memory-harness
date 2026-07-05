@@ -207,10 +207,43 @@ def build_store(store_path: str) -> MemoryStore:
     # Compose the opt-in retrieval wrappers (all default-off, so production is byte-identical
     # unless a flag is set): cross-backend RRF fusion innermost (it replaces the routed read
     # itself), then query-expansion (it fans the query out and merges base candidates), then
-    # deterministic coverage re-rank, then the cross-encoder reranker over the merged/ranked set.
-    return _maybe_wrap_reranker(
-        _maybe_wrap_coverage(_maybe_wrap_query_expand(_maybe_wrap_fusion(store, backends)))
+    # deterministic coverage re-rank, then the cross-encoder reranker over the merged/ranked
+    # set, then the supersession filter OUTERMOST (it must see the final hits — fusion reads
+    # the raw backends, so any inner placement would be bypassed on the fused path).
+    return _maybe_wrap_supersede(
+        _maybe_wrap_reranker(
+            _maybe_wrap_coverage(_maybe_wrap_query_expand(_maybe_wrap_fusion(store, backends)))
+        )
     )
+
+
+def _maybe_wrap_supersede(store: MemoryStore) -> MemoryStore:
+    """Optionally hide supersession audit rows from recall (ADR-storage-015).
+
+    With ``$MEMORY_SUPERSEDE=1`` the dreaming worker RETAINS each contradiction loser as
+    an audit row (metadata ``superseded_by`` / ``superseded_at``; winner gets
+    ``supersedes_id``) instead of deleting it. This wrapper is the matching read side:
+    ``search`` drops any hit whose metadata carries ``superseded_by``, with
+    ``search(..., include_superseded=True)`` as the audit escape hatch. ``get`` / ``all``
+    stay raw so audit tooling always reaches the retained rows. The first fetch is the
+    plain inner top-k, so a store with no superseded rows returns byte-identical results.
+    Off by default:
+
+    * ``$MEMORY_SUPERSEDE=1`` (or ``true``/``on``) — enable.
+    * unset / ``0`` / ``off`` / ``false`` / ``none`` — no wrapper (default; current behavior).
+
+    Preserves the observability attrs; lazy import.
+    """
+    choice = (os.environ.get("MEMORY_SUPERSEDE") or "").strip().lower()
+    if choice in ("", "0", "off", "false", "none"):
+        return store
+    from memeval.stores.supersede import SupersedeFilterStore
+
+    wrapped = SupersedeFilterStore(store)
+    for attr in ("profile_name", "recall_min_score"):
+        if hasattr(store, attr):
+            setattr(wrapped, attr, getattr(store, attr))
+    return wrapped
 
 
 def _maybe_wrap_fusion(store: MemoryStore, backends: dict[str, MemoryStore]) -> MemoryStore:
