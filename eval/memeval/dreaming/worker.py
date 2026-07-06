@@ -278,6 +278,17 @@ def _read_use_induction() -> bool:
     return os.environ.get("DREAM_INDUCTION") == "1"
 
 
+def _read_provenance_strict() -> bool:
+    """ADR-dreaming-030: provenance quarantine is STRICT-ONLY, default OFF.
+
+    Only the literal ``DREAM_PROVENANCE=strict`` routes provenance-less
+    daydream lessons to the quarantine set. ``"1"`` (attach-only) and unset
+    quarantine nothing — pre-030 items with no provenance field at all are
+    explicitly grandfathered unless an operator opts into strict.
+    """
+    return os.environ.get("DREAM_PROVENANCE", "").strip().lower() == "strict"
+
+
 def _read_use_supersede() -> bool:
     """ADR-storage-015: supersession chains are DEFAULT OFF.
 
@@ -849,8 +860,13 @@ def _detect_contradictions_neighborhood(
     now: float,
     k: int = _DEFAULT_NEIGHBORHOOD_K,
     protected_ids: set[str] | None = None,
+    exclude_ids: set[str] | None = None,
 ) -> ContradictionResult:
     """ADR-dreaming-028 §2 — neighborhood-scoped contradiction judgment.
+
+    ``exclude_ids`` (ADR-dreaming-030): ids filtered out of every
+    store-searched neighborhood BEFORE the LLM sees the batch — an excluded
+    item never enters a pair judgment, so it can be neither loser nor winner.
 
     For each pivot item (up to ``max_calls`` pivots), fetches the K nearest
     neighbors via :func:`_neighborhood_for` and asks the LLM to find
@@ -901,6 +917,11 @@ def _detect_contradictions_neighborhood(
         # the search backend has no neighbors OR errors. A thin
         # neighborhood has no pairs to judge — skip and don't burn a call.
         neighborhood = _neighborhood_for(store, pivot, k=k)
+        if exclude_ids:
+            # ADR-dreaming-030: store.search can resurface items the caller
+            # deliberately removed from `items` (quarantined lessons); drop
+            # them here so they never reach the LLM batch.
+            neighborhood = [it for it in neighborhood if it.item_id not in exclude_ids]
         if len(neighborhood) < 2:
             continue
         pivots_processed += 1
@@ -1068,8 +1089,13 @@ def _detect_duplicates_neighborhood(
     now: float,
     k: int = _DEFAULT_NEIGHBORHOOD_K,
     protected_ids: set[str] | None = None,
+    exclude_ids: set[str] | None = None,
 ) -> DedupResult:
     """ADR-dreaming-028 §2 PR #2e — neighborhood-scoped dedup judgment.
+
+    ``exclude_ids`` (ADR-dreaming-030): ids filtered out of every
+    store-searched neighborhood BEFORE the LLM sees the batch — an excluded
+    item never enters a pair judgment, so it can be neither loser nor winner.
 
     For each pivot item (up to ``max_calls`` pivots), fetches the K nearest
     neighbors via :func:`_neighborhood_for` and asks the LLM ``DEDUP_SYSTEM_PROMPT``
@@ -1115,6 +1141,11 @@ def _detect_duplicates_neighborhood(
         if llm_calls >= max_calls:
             break
         neighborhood = _neighborhood_for(store, pivot, k=k)
+        if exclude_ids:
+            # ADR-dreaming-030: store.search can resurface items the caller
+            # deliberately removed from `items` (quarantined lessons); drop
+            # them here so they never reach the LLM batch.
+            neighborhood = [it for it in neighborhood if it.item_id not in exclude_ids]
         if len(neighborhood) < 2:
             continue
         pivots_processed += 1
@@ -1952,6 +1983,11 @@ class DreamingWorker:
          2. NFS detection BEFORE basedir lock.
          3. Acquire basedir flock.
          4. Walk ``store.all()``.
+            (ADR-dreaming-030: under ``DREAM_PROVENANCE=strict`` only,
+            provenance-less daydream lessons are quarantined out of the
+            working set here — left in the store, untouched by every pass;
+            the neighborhood passes additionally exclude the quarantined
+            ids from their store-searched neighbor batches.)
          5. TTL pass: select pruned ids; ``self.store.delete()`` each (Job 4).
          6. Re-scan surviving items + cluster by normalized content.
          7. Dedup pass: pick winner per cluster; ``self.store.delete()`` losers (Job 1).
@@ -1999,13 +2035,49 @@ class DreamingWorker:
             items: list[MemoryItem] = []
             for _page in _iter_store_pages(self.store):
                 items.extend(_page)
+
+            # ── ADR-dreaming-030 provenance quarantine (strict-only) ────────
+            # Under DREAM_PROVENANCE=strict, a daydream-distilled lesson with
+            # no provenance capsule is routed to a quarantine set: it stays in
+            # the store untouched but does NOT participate in this pass, so no
+            # consolidation mutation can act on an unattributed lesson. Any
+            # other flag value (unset, "1") quarantines nothing — pre-030
+            # items are explicitly grandfathered. Invisibility is enforced at
+            # TWO seams: (1) quarantined items are dropped from the working
+            # set here; (2) the neighborhood passes below receive the ids as
+            # `exclude_ids`, because they re-fetch neighbors via store.search
+            # and would otherwise resurface quarantined items into their LLM
+            # batches. A quarantined id can therefore be neither a pair loser
+            # nor a pair winner, so it never appears in the 5 mutation-
+            # disjoint sets.
+            quarantined_ids: set[str] = set()
+            if _read_provenance_strict():
+                participating: list[MemoryItem] = []
+                for it in items:
+                    if it.source == "daydream" and "provenance" not in (it.metadata or {}):
+                        quarantined_ids.add(it.item_id)
+                    else:
+                        participating.append(it)
+                items = participating
+                if quarantined_ids:
+                    emit(
+                        "dream.provenance_quarantined",
+                        n_items=len(quarantined_ids),
+                        item_ids=sorted(quarantined_ids),
+                    )
+
             # ADR-storage-015: supersession audit rows are INERT to consolidation.
             # A retained contradiction loser must never be re-judged (it would
             # re-contradict its winner every run), dedup-retired, or TTL-pruned
             # (either would destroy the audit row). Unconditional on purpose:
             # such rows only exist if MEMORY_SUPERSEDE was ever enabled, so any
             # store without them — every store today with the flag off — walks
-            # through this filter byte-identically.
+            # through this filter byte-identically. Independent of the
+            # provenance quarantine above: a superseded item's provenance
+            # metadata (if any) is untouched by this filter, and a
+            # provenance-less item can still be superseded — the two concerns
+            # key off disjoint metadata fields (``superseded_by`` vs.
+            # ``provenance``) and neither reads the other's markers.
             from ..stores.supersede import is_superseded  # lazy (§J-J3-2 posture)
 
             items = [it for it in items if not is_superseded(it)]
@@ -2106,6 +2178,7 @@ class DreamingWorker:
                     session_id=_session_id_for_dream(basedir),
                     now=now_cached,
                     protected_ids={c["winner_id"] for c in cluster_specs},
+                    exclude_ids=quarantined_ids,
                 )
                 for _dpair in _dedup_result.pairs:
                     self.store.delete(_dpair.loser_id)
@@ -2141,6 +2214,7 @@ class DreamingWorker:
                     session_id=_session_id_for_dream(basedir),
                     now=now_cached,
                     protected_ids=cluster_winners_set,
+                    exclude_ids=quarantined_ids,
                 )
             else:
                 contradiction_result = _detect_contradictions(
