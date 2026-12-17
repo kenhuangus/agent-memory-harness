@@ -396,6 +396,19 @@ def test_subprocess_env_drops_unknown_secrets(monkeypatch: pytest.MonkeyPatch, t
     assert "AWS_SECRET_ACCESS_KEY" not in kwargs["env"]
 
 
+def test_subprocess_env_passes_dream_extraction_variant_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """§F — DREAM_EXTRACTION_VARIANT reaches the daydream child (ADR-dreaming-023, #134)."""
+    recorder = _Recorder()
+    _patch_subprocess(monkeypatch, recorder)
+    _make_settings_via_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("DREAM_EXTRACTION_VARIANT", "V3")
+    hooks_handler.handle("Stop", {"session_id": "s1"})
+    _, kwargs = recorder.calls[0]
+    assert kwargs["env"].get("DREAM_EXTRACTION_VARIANT") == "V3"
+
+
 def test_handle_writes_filenotfounderror_message_to_stderr(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
