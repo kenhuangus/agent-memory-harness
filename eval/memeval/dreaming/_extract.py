@@ -64,6 +64,23 @@ def _retry_enabled() -> bool:
             not in ("0", "off", "false", "none"))
 
 
+#: Provenance-capsule excerpt cap (ADR-dreaming-030). The capsule stores a
+#: verbatim prefix of the REDACTED source chunk — enough to trace a distilled
+#: lesson back to its origin without re-persisting whole transcripts.
+_PROVENANCE_EXCERPT_MAX_LEN: int = 500
+
+
+def _provenance_enabled() -> bool:
+    """Whether provenance capsules are attached ($DREAM_PROVENANCE, default OFF).
+
+    Any truthy value (``"1"``, ``"strict"``, …) attaches; unset/``0``/off/false/
+    none keeps today's writes byte-identical. ``"strict"`` additionally activates
+    the worker-side quarantine (see ``worker._read_provenance_strict``).
+    """
+    return (os.environ.get("DREAM_PROVENANCE", "").strip().lower()
+            not in ("", "0", "off", "false", "none"))
+
+
 def _parse_validate(text: str) -> tuple[dict | None, str | None]:
     """Parse `text` and validate the top-level extraction shape.
 
@@ -306,6 +323,22 @@ def extract_memories(
             )
         except _ParseError:
             n_dropped += 1
+
+    # ── Provenance capsule (ADR-dreaming-030, $DREAM_PROVENANCE default OFF) ──
+    # Attached CODE-SIDE so the sha256-pinned extraction prompt stays untouched:
+    # every distilled lesson records the session it was extracted from
+    # (`attributed_to`), a verbatim capped excerpt of the REDACTED source chunk,
+    # and the extraction time + model. Flag off ⇒ this block is skipped and the
+    # written items are byte-identical to pre-030 behavior.
+    if items and _provenance_enabled():
+        excerpt = str(redacted_chunk)[:_PROVENANCE_EXCERPT_MAX_LEN]
+        for item in items:
+            item.metadata["provenance"] = {
+                "attributed_to": session_id,
+                "excerpt": excerpt,
+                "extracted_at": now,
+                "model": client.model,
+            }
 
     # ── Rejection-candidate parse pass (halliday-amended plan §§B1/B2/B3 + A1/A2) ─
     # The LLM is asked to emit a parallel `rejected` array carrying the
